@@ -108,8 +108,55 @@ def ransac_ground(xyz, iters: int = 100, dist: float = 0.15, seed=1, max_range: 
     Returns:
         dict ``{normal [a, b, c], d, inliers (count of best RANSAC plane), candidates (m), height (n,) float32}``.
     """
-    # TODO 2: write your code here (see README).
-    raise NotImplementedError("TODO 2")
+    p = np.asarray(xyz, dtype=np.float32).reshape(-1, 3)
+    pd = p.astype(np.float64)
+    # 1. candidates: points within max_range (BEV), then every stride-th one
+    near = np.nonzero(pd[:, 0] ** 2 + pd[:, 1] ** 2 <= max_range * max_range)[0]
+    stride = max(1, len(near) // sample)
+    cand = pd[near[::stride]]
+    m = len(cand)
+    cx, cy, cz = cand[:, 0], cand[:, 1], cand[:, 2]
+
+    # 2. RANSAC: 3 distinct candidates -> plane, count inliers, keep the best
+    rng = np.random.default_rng(seed)
+    best, best_count = None, -1
+    if m >= 3:
+        for _ in range(iters):
+            i0, i1, i2 = rng.choice(m, 3, replace=False)
+            p0 = cand[i0]
+            nrm = np.cross(cand[i1] - p0, cand[i2] - p0)
+            L = float(np.linalg.norm(nrm))
+            if L < 1e-9:
+                continue  # collinear sample
+            a, b, c = nrm / L
+            if c < 0:
+                a, b, c = -a, -b, -c
+            if c < min_normal_z:
+                continue  # too steep to be the road
+            d = -(a * p0[0] + b * p0[1] + c * p0[2])
+            cnt = int(np.count_nonzero(np.abs(a * cx + b * cy + c * cz + d) <= dist))
+            if cnt > best_count:
+                best_count, best = cnt, (float(a), float(b), float(c), float(d))
+
+    # 3. fallback: horizontal plane at the 5th percentile of candidate z
+    if best is None:
+        z0 = float(np.percentile(cz, 5)) if m else 0.0
+        best, best_count = (0.0, 0.0, 1.0, -z0), 0
+    a, b, c, d = best
+
+    # 4. least-squares refit z = p x + q y + r on the inliers of the best plane
+    inl = np.abs(a * cx + b * cy + c * cz + d) <= dist
+    if m >= 3 and np.count_nonzero(inl) >= 3:
+        A = np.column_stack([cx[inl], cy[inl], np.ones(int(inl.sum()))])
+        (pp, qq, rr), *_ = np.linalg.lstsq(A, cz[inl], rcond=None)
+        L = math.sqrt(pp * pp + qq * qq + 1)
+        na, nb, nc = -pp / L, -qq / L, 1 / L
+        if nc >= min_normal_z:
+            a, b, c, d = float(na), float(nb), float(nc), float(-rr / L)
+
+    # 5. signed distance of every input point to the plane
+    height = (a * pd[:, 0] + b * pd[:, 1] + c * pd[:, 2] + d).astype(np.float32)
+    return {"normal": [a, b, c], "d": d, "inliers": int(best_count), "candidates": int(m), "height": height}
 
 
 def plane_z(g, x, y):
